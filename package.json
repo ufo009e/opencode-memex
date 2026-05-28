@@ -1,0 +1,45 @@
+{
+  "name": "opencode-memex",
+  "version": "1.0.0",
+  "description": "Persistent memory & knowledge graph plugin for OpenCode — remember facts, decisions, preferences across sessions",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src/index.ts",
+    "memory",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "memex": "./memory"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "plugin",
+    "memory",
+    "knowledge-graph",
+    "sqlite",
+    "fts5",
+    "persistent",
+    "recall",
+    "memex"
+  ],
+  "author": "",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ufo009e/opencode-memex"
+  },
+  "homepage": "https://github.com/ufo009e/opencode-memex#readme",
+  "bugs": {
+    "url": "https://github.com/ufo009e/opencode-memex/issues"
+  },
+  "dependencies": {
+    "@opencode-ai/plugin": "latest"
+  }
+}

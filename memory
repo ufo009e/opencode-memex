@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""
+memory — CLI for opencode-memory plugin
+
+Commands:
+  show                        list memories for current directory (last 200)
+  show --all                  list all memories across every workspace
+  show -d ~/project           list memories for a specific directory
+  show -n 50                  list last 50 memories
+  search <query>              full-text search memories (current workspace)
+  search <query> --all        search across all workspaces
+  delete <id> [id2 ...]       delete memories by ID
+  clear                       clear all memories for current directory (confirms)
+  clear --all                 clear everything
+  clear --before 7d           clear memories older than 7 days
+  status                      database size + per-workspace breakdown
+  kg show                     list knowledge graph entities and relationships
+  kg show --all               all KG entries across workspaces
+  kg delete <id> [id2 ...]    delete KG relationships by ID
+
+Database: ~/.local/share/opencode-memory/memory.db
+"""
+
+import sqlite3
+import sys
+import os
+import re
+from pathlib import Path
+from datetime import datetime, timezone
+
+# ─── DB ──────────────────────────────────────────────────────
+
+DB_PATH = Path.home() / ".local" / "share" / "opencode-memory" / "memory.db"
+
+
+def open_db(readonly=True):
+    if not DB_PATH.exists():
+        return None
+    uri = f"file:{DB_PATH}?mode=ro" if readonly else str(DB_PATH)
+    try:
+        if readonly:
+            conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
+        else:
+            conn = sqlite3.connect(str(DB_PATH), timeout=5)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+    except sqlite3.OperationalError as e:
+        print(f"Failed to open memory database: {e}", file=sys.stderr)
+        return None
+
+
+# ─── Helpers ─────────────────────────────────────────────────
+
+def short(ws: str) -> str:
+    home = str(Path.home())
+    # FIX: use os.sep check to avoid /rootfs matching /root home
+    if ws == home:
+        return "~"
+    if ws.startswith(home + os.sep):
+        return "~" + ws[len(home):]
+    return ws
+
+
+def clip(s: str, max_len: int) -> str:
+    line = " ".join(s.split())
+    return line if len(line) <= max_len else line[: max_len - 1] + "…"
+
+
+def age(ts_ms: int) -> str:
+    diff = (datetime.now(timezone.utc).timestamp() * 1000) - ts_ms
+    diff = max(0, diff)
+    m = round(diff / 60_000)
+    if m < 1:
+        return "now"
+    if m < 60:
+        return f"{m}m"
+    h = round(m / 60)
+    if h < 24:
+        return f"{h}h"
+    return f"{round(h / 24)}d"
+
+
+def fmt_date(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def fmt_bytes(b: int) -> str:
+    if b < 1024:
+        return f"{b} B"
+    if b < 1024 * 1024:
+        return f"{b/1024:.1f} KB"
+    return f"{b/1024/1024:.1f} MB"
+
+
+def parse_duration(s: str):
+    """Parse '7d', '24h', '30m' to milliseconds. Returns None on failure."""
+    m = re.match(r'^(\d+)\s*([dhm])$', s.lower())
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2)
+    return n * {"d": 86_400_000, "h": 3_600_000, "m": 60_000}[unit]
+
+
+def parse_flags(argv):
+    """Minimal flag parser. Returns (flags dict, positional list)."""
+    flags = {}
+    positional = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--"):
+            key = a[2:]
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                # Support repeated --dir
+                if key in ("dir", "d", "before", "b", "limit", "n", "type", "room"):
+                    existing = flags.get(key)
+                    val = argv[i + 1]
+                    if existing is None:
+                        flags[key] = val
+                    elif isinstance(existing, list):
+                        existing.append(val)
+                    else:
+                        flags[key] = [existing, val]
+                else:
+                    flags[key] = argv[i + 1]
+                i += 2
+            else:
+                flags[key] = True
+                i += 1
+        elif a.startswith("-") and len(a) == 2:
+            key = a[1:]
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                existing = flags.get(key)
+                val = argv[i + 1]
+                if existing is None:
+                    flags[key] = val
+                elif isinstance(existing, list):
+                    existing.append(val)
+                else:
+                    flags[key] = [existing, val]
+                i += 2
+            else:
+                flags[key] = True
+                i += 1
+        else:
+            positional.append(a)
+            i += 1
+    return flags, positional
+
+
+def get_dir_flag(flags):
+    """Resolve -d / --dir flag to absolute path, or None."""
+    raw = flags.get("dir") or flags.get("d")
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        raw = raw[-1]
+    return str(Path(raw).resolve())
+
+
+def get_dirs_flag(flags):
+    """Resolve repeated -d / --dir flags to list of absolute paths."""
+    raw = flags.get("dir") or flags.get("d")
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(Path(d).resolve()) for d in raw]
+    return [str(Path(raw).resolve())]
+
+
+# ─── Commands ─────────────────────────────────────────────────
+
+CONTENT_MAX = 200
+DEFAULT_LIMIT = 200
+
+
+def cmd_show(argv):
+    flags, _ = parse_flags(argv)
+    conn = open_db()
+    if not conn:
+        print("No memories yet.")
+        return
+
+    explicit_dir = get_dir_flag(flags)
+    has_all      = bool(flags.get("all") or flags.get("a"))
+    limit        = int(flags.get("n") or flags.get("limit") or DEFAULT_LIMIT)
+    if has_all:
+        limit = 1_000_000
+    filter_dir   = explicit_dir or (None if has_all else os.getcwd())
+
+    params = []
+    where  = "WHERE 1=1"
+    if filter_dir:
+        where += " AND workspace = ?"
+        params.append(filter_dir)
+
+    rows = conn.execute(
+        f"SELECT id, workspace, type, room, content, created_at, access_count "
+        f"FROM memories {where} ORDER BY created_at DESC LIMIT ?",
+        params + [limit],
+    ).fetchall()
+
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM memories {where}", params
+    ).fetchone()[0]
+
+    stats_all      = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    stats_entities = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+    stats_triples  = conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0]
+
+    # Fallback: cwd empty → show latest 30 globally
+    fallback = False
+    if not rows and not explicit_dir and not has_all and stats_all > 0:
+        fallback = True
+        rows = conn.execute(
+            "SELECT id, workspace, type, room, content, created_at, access_count "
+            "FROM memories ORDER BY created_at DESC LIMIT 30"
+        ).fetchall()
+        total = stats_all
+
+    conn.close()
+
+    if not rows:
+        print("No memories stored yet.")
+        return
+
+    show_workspace = has_all or fallback or not filter_dir
+    if fallback:
+        print(f"\nNo memories for {short(os.getcwd())}. Showing latest 30 across all workspaces ({stats_all} total):")
+    else:
+        scope = short(explicit_dir) if explicit_dir else ("All workspaces" if has_all else short(os.getcwd()))
+        print(f"\n{scope} — {total} memories")
+    if stats_entities > 0 or stats_triples > 0:
+        print(f"KG: {stats_entities} entities, {stats_triples} relationships")
+    print()
+
+    for r in rows:
+        ws_label = f"{short(r['workspace'])}  " if show_workspace else ""
+        meta     = f"[{r['type']}/{r['room']}]  {age(r['created_at'])}  ×{r['access_count']}"
+        print(f"  {r['id']}  {ws_label}{meta}")
+        print(f"  {clip(r['content'], CONTENT_MAX)}")
+        print()
+
+    if not fallback and len(rows) < total:
+        print(f"  … and {total - len(rows)} more (use --all or -n)\n")
+    if fallback:
+        print("  Use --all to see all, or -d <path> to filter by workspace.\n")
+
+
+def cmd_search(argv):
+    flags, positional = parse_flags(argv)
+    query = " ".join(positional).strip()
+    if not query:
+        print("Usage: memory search <query>", file=sys.stderr)
+        sys.exit(1)
+
+    conn = open_db()
+    if not conn:
+        print("No memories yet.")
+        return
+
+    has_all     = bool(flags.get("all") or flags.get("a"))
+    explicit_dir = get_dir_flag(flags)
+    workspace   = None if has_all else (explicit_dir or os.getcwd())
+    limit       = int(flags.get("n") or flags.get("limit") or 20)
+    type_filter = flags.get("type")
+    room_filter = flags.get("room")
+
+    # FIX: quote each token individually — matches plugin per-token AND semantics
+    # "sqlite search" → "sqlite" "search" (both words must appear, any order)
+    terms = [t for t in query.split() if t]
+    fts_q = " ".join('"' + t.replace('"', '""') + '"' for t in terms)
+    params = [fts_q]
+    where  = ""
+    if workspace:
+        where += " AND m.workspace = ?"
+        params.append(workspace)
+    if type_filter:
+        where += " AND m.type = ?"
+        params.append(type_filter)
+    if room_filter:
+        where += " AND m.room = ?"
+        params.append(room_filter)
+    params.append(limit)
+
+    rows = []
+    try:
+        rows = conn.execute(
+            f"SELECT m.id, m.workspace, m.type, m.room, m.content, m.tags, m.created_at "
+            f"FROM memories_fts f JOIN memories m ON m.rowid = f.rowid "
+            f"WHERE memories_fts MATCH ? {where} "
+            f"ORDER BY rank LIMIT ?",
+            params,
+        ).fetchall()
+    except sqlite3.OperationalError as e:
+        print(f"Search error: {e}", file=sys.stderr)
+    conn.close()
+
+    if not rows:
+        scope = "all workspaces" if has_all else short(workspace or os.getcwd())
+        print(f'No results for "{query}" in {scope}.')
+        return
+
+    scope = "all workspaces" if has_all else short(workspace or os.getcwd())
+    print(f'\n{len(rows)} result(s) for "{query}" in {scope}:\n')
+    for r in rows:
+        ws_label = f" [{short(r['workspace'])}]" if has_all or explicit_dir else ""
+        tags     = f"  tags:{r['tags']}" if r["tags"] else ""
+        print(f"  {r['id']}  [{r['type']}/{r['room']}]{ws_label}  {age(r['created_at'])}{tags}")
+        print(f"  {clip(r['content'], CONTENT_MAX)}")
+        print()
+
+
+def cmd_delete(argv):
+    _, positional = parse_flags(argv)
+    if not positional:
+        print("Usage: memory delete <id> [id2 ...]", file=sys.stderr)
+        sys.exit(1)
+
+    conn = open_db(readonly=False)
+    if not conn:
+        print("No memory database found.", file=sys.stderr)
+        sys.exit(1)
+
+    deleted = 0
+    for mid in positional:
+        row = conn.execute("SELECT id, content FROM memories WHERE id = ?", (mid,)).fetchone()
+        if not row:
+            print(f"  Not found: {mid}", file=sys.stderr)
+            continue
+        conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
+        conn.commit()
+        print(f"  Deleted: {clip(row['content'], 80)}")
+        deleted += 1
+
+    conn.close()
+    if deleted:
+        print(f"\n{deleted} memor{'y' if deleted == 1 else 'ies'} deleted.")
+    if deleted < len(positional):
+        sys.exit(1)
+
+
+def cmd_clear(argv):
+    flags, _ = parse_flags(argv)
+    conn = open_db(readonly=False)
+    if not conn:
+        print("No memory database found.")
+        return
+
+    clear_all = bool(flags.get("all") or flags.get("a"))
+    dirs      = get_dirs_flag(flags)
+    before    = flags.get("before") or flags.get("b")
+    before_ms = parse_duration(before) if before else None
+
+    # FIX: --all and -d are mutually exclusive — prevent accidental global wipe
+    if clear_all and dirs:
+        print("Error: --all and -d/--dir cannot be used together.", file=sys.stderr)
+        print("Use --all to clear everything, or -d <dir> to clear specific workspaces.", file=sys.stderr)
+        conn.close()
+        sys.exit(1)
+
+    if before and before_ms is None:
+        print(f"Invalid duration: {before}  (supported: 7d, 24h, 30m)", file=sys.stderr)
+        conn.close()
+        sys.exit(1)
+
+    cutoff       = int(datetime.now(timezone.utc).timestamp() * 1000) - before_ms if before_ms else None
+    target_dirs  = dirs if dirs else ([] if clear_all else [os.getcwd()])
+
+    where_parts  = []
+    params       = []
+    if not clear_all or dirs:
+        ph = ",".join("?" * len(target_dirs))
+        where_parts.append(f"workspace IN ({ph})")
+        params.extend(target_dirs)
+    if cutoff:
+        where_parts.append("created_at < ?")
+        params.append(cutoff)
+
+    where    = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+    count_q  = f"SELECT COUNT(*) FROM memories {where}"
+    count    = conn.execute(count_q, params).fetchone()[0]
+
+    if count == 0:
+        scope = "all workspaces" if clear_all else ", ".join(short(d) for d in target_dirs)
+        print(f"No matching memories{f' older than {before}' if before else ''} for {scope}.")
+        conn.close()
+        return
+
+    scope      = "ALL workspaces" if clear_all else ", ".join(short(d) for d in target_dirs)
+    time_label = f" older than {before}" if before else ""
+    ans = input(f"Will delete {count} memories{time_label} from {scope}. Continue? (y/N) ")
+    if ans.lower() != "y":
+        print("Cancelled.")
+        conn.close()
+        return
+
+    if clear_all and not cutoff:
+        conn.execute("DELETE FROM triples")
+        conn.execute("DELETE FROM entities")
+        conn.execute("DELETE FROM memories")
+    else:
+        del_where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        conn.execute(f"DELETE FROM memories {del_where}", params)
+        if not cutoff:
+            for d in target_dirs:
+                conn.execute("DELETE FROM triples WHERE workspace = ?", (d,))
+                conn.execute("DELETE FROM entities WHERE workspace = ?", (d,))
+
+    conn.commit()
+    conn.close()
+    print(f"Deleted {count} memories.")
+
+
+def cmd_status():
+    conn = open_db()
+    if not conn:
+        print("No memory database found.")
+        return
+
+    db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
+
+    total_mem      = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    total_entities = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+    total_triples  = conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0]
+
+    print(f"\nMemory Database: {DB_PATH}")
+    print(f"Size: {fmt_bytes(db_size)}")
+    print(f"Total: {total_mem} memories, {total_entities} entities, {total_triples} relationships\n")
+
+    if not total_mem:
+        conn.close()
+        return
+
+    workspaces = conn.execute(
+        "SELECT workspace, COUNT(*) as count, MIN(created_at) as oldest, "
+        "MAX(created_at) as newest, SUM(LENGTH(content)) as content_size "
+        "FROM memories GROUP BY workspace ORDER BY count DESC"
+    ).fetchall()
+
+    col_w = 45
+    print(f"  {'Directory'.ljust(col_w)} {'Count':>6} {'Size':>9} {'Oldest':>8} {'Newest':>8}")
+    print(f"  {'─'*col_w} {'─'*6} {'─'*9} {'─'*8} {'─'*8}")
+    for ws in workspaces:
+        print(
+            f"  {short(ws['workspace']).ljust(col_w)} "
+            f"{ws['count']:>6} "
+            f"{fmt_bytes(ws['content_size']):>9} "
+            f"{age(ws['oldest']):>8} "
+            f"{age(ws['newest']):>8}"
+        )
+    print()
+    conn.close()
+
+
+def cmd_kg_show(argv):
+    flags, _ = parse_flags(argv)
+    conn = open_db()
+    if not conn:
+        print("No memory database found.")
+        return
+
+    has_all     = bool(flags.get("all") or flags.get("a"))
+    explicit_dir = get_dir_flag(flags)
+    workspace   = None if has_all else (explicit_dir or os.getcwd())
+
+    ent_params = []
+    ent_where  = "WHERE 1=1"
+    if workspace:
+        ent_where += " AND (workspace = ? OR workspace = '')"
+        ent_params.append(workspace)
+
+    entities = conn.execute(
+        f"SELECT id, name, type, workspace FROM entities {ent_where} ORDER BY updated_at DESC",
+        ent_params,
+    ).fetchall()
+
+    tri_params = [int(datetime.now(timezone.utc).timestamp() * 1000)]
+    tri_where  = "WHERE (t.valid_until IS NULL OR t.valid_until > ?)"
+    if workspace:
+        tri_where += " AND (t.workspace = ? OR t.workspace = '')"
+        tri_params.append(workspace)
+
+    triples = conn.execute(
+        f"SELECT t.id, s.name as subj, t.predicate, o.name as obj, t.workspace, t.valid_from "
+        f"FROM triples t "
+        f"JOIN entities s ON s.id = t.subject_id "
+        f"JOIN entities o ON o.id = t.object_id "
+        f"{tri_where} ORDER BY t.created_at DESC",
+        tri_params,
+    ).fetchall()
+
+    conn.close()
+
+    scope = "all workspaces" if has_all else short(workspace or os.getcwd())
+    print(f"\nKnowledge Graph — {scope}")
+    print(f"{len(entities)} entities, {len(triples)} relationships\n")
+
+    if entities:
+        print("Entities:")
+        for e in entities:
+            ws_label = f" [{short(e['workspace'])}]" if e["workspace"] else " [global]"
+            print(f"  {e['id']}  {e['name']} ({e['type']}){ws_label}")
+        print()
+
+    if triples:
+        print("Relationships:")
+        for t in triples:
+            ws_label = f" [{short(t['workspace'])}]" if t["workspace"] else " [global]"
+            print(f"  {t['id']}  {t['subj']} --[{t['predicate']}]--> {t['obj']}{ws_label}  ({age(t['valid_from'])})")
+        print()
+
+
+def cmd_kg_delete(argv):
+    _, positional = parse_flags(argv)
+    if not positional:
+        print("Usage: memory kg delete <id> [id2 ...]", file=sys.stderr)
+        sys.exit(1)
+
+    conn = open_db(readonly=False)
+    if not conn:
+        print("No memory database found.", file=sys.stderr)
+        sys.exit(1)
+
+    deleted = 0
+    for tid in positional:
+        row = conn.execute("SELECT id FROM triples WHERE id = ?", (tid,)).fetchone()
+        if not row:
+            print(f"  Not found: {tid}", file=sys.stderr)
+            continue
+        conn.execute("DELETE FROM triples WHERE id = ?", (tid,))
+        conn.commit()
+        print(f"  Deleted triple: {tid}")
+        deleted += 1
+
+    conn.close()
+    if deleted:
+        print(f"\n{deleted} relationship{'s' if deleted != 1 else ''} deleted.")
+    if deleted < len(positional):
+        sys.exit(1)
+
+
+# ─── Help ────────────────────────────────────────────────────
+
+HELP = f"""
+Usage: memory <command> [options]
+
+Commands:
+  show                    list memories for current directory (last {DEFAULT_LIMIT})
+  search <query>          full-text search across memories
+  delete <id> [id2 ...]   delete memories by ID
+  clear                   bulk-delete memories (asks for confirmation)
+  status                  database size + per-workspace breakdown
+  kg show                 list knowledge graph entities and relationships
+  kg delete <id> [id2 ...] delete KG relationships by ID
+
+Options for show / search:
+  -d, --dir <path>        filter by workspace directory
+  -a, --all               include all workspaces (no limit)
+  -n, --limit <num>       max results (default: {DEFAULT_LIMIT})
+  --type <type>           filter: learning|decision|fact|preference|correction
+  --room <room>           filter: general|technical|config|troubleshooting|security|documentation
+
+Options for clear:
+  -d, --dir <path>        workspace to clear (repeatable: -d ~/a -d ~/b)
+  -a, --all               clear ALL workspaces
+  -b, --before <duration> only delete older than duration (7d, 24h, 30m)
+
+Examples:
+  memory show                            list last {DEFAULT_LIMIT} memories (current dir)
+  memory show --all                      list all across every workspace
+  memory show -d ~/project               list memories for ~/project
+  memory show -n 10                      list last 10 memories
+  memory search "SQLite FTS5"            full-text search (current dir)
+  memory search "plugin" --all           search across all workspaces
+  memory search "plugin" --type fact     search with type filter
+  memory delete abc123 def456            delete by ID
+  memory clear                           clear current workspace (confirms)
+  memory clear --before 7d               clear older than 7 days
+  memory clear --all                     clear everything
+  memory status                          database size + per-workspace stats
+  memory kg show                         show knowledge graph
+  memory kg show --all                   show all KG entries
+  memory kg delete t_abc123              delete a relationship
+
+Database: {DB_PATH}
+"""
+
+
+# ─── Router ──────────────────────────────────────────────────
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        print(HELP)
+        return
+
+    cmd  = argv[0]
+    rest = argv[1:]
+
+    dispatch = {
+        "show":   cmd_show,
+        "list":   cmd_show,
+        "ls":     cmd_show,
+        "search": cmd_search,
+        "find":   cmd_search,
+        "delete": cmd_delete,
+        "del":    cmd_delete,
+        "rm":     cmd_delete,
+        "clear":  cmd_clear,
+        "status": lambda _: cmd_status(),
+        "stat":   lambda _: cmd_status(),
+    }
+
+    if cmd in dispatch:
+        dispatch[cmd](rest)
+    elif cmd == "kg":
+        sub = rest[0] if rest else None
+        if sub in ("show", "list", "ls", None):
+            cmd_kg_show(rest[1:] if rest else [])
+        elif sub in ("delete", "del", "rm"):
+            cmd_kg_delete(rest[1:])
+        else:
+            print(f"Unknown kg subcommand: {sub}", file=sys.stderr)
+            print(HELP)
+            sys.exit(1)
+    elif cmd in ("--help", "-h", "help"):
+        print(HELP)
+    else:
+        print(f"Unknown command: {cmd}", file=sys.stderr)
+        print(HELP)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
